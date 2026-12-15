@@ -104,9 +104,18 @@ if meta_df is None and audio_dir_path is None:
     st.info("Select **Load Built-in Sample Dataset** or provide your Mozilla Data Collective files in the sidebar.")
     st.stop()
 
-meta_result = (\n    audit_metadata(meta_df, gender_imbalance_threshold=gender_imbalance_threshold)\n    if meta_df is not None\n    else None\n)
+meta_result = (
+    audit_metadata(meta_df, gender_imbalance_threshold=gender_imbalance_threshold)
+    if meta_df is not None
+    else None
+)
 audio_result = (
-    audit_audio_directory(\n        audio_dir_path,\n        max_files=max_audio_files,\n        clip_threshold=clipping_threshold,\n        silence_warn_ratio=silence_threshold,\n    )
+    audit_audio_directory(
+        audio_dir_path,
+        max_files=max_audio_files,
+        clip_threshold=clipping_threshold,
+        silence_warn_ratio=silence_threshold,
+    )
     if audio_dir_path is not None
     else None
 )
