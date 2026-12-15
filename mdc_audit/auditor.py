@@ -172,6 +172,7 @@ def audit_audio_directory(
     audio_dir: str | Path,
     max_files: int = 200,
     silence_warn_ratio: float = 0.50,
+    clip_threshold: float = 0.99,
 ) -> AudioAuditResult:
     """Scan audio files in a directory and aggregate quality metrics."""
     directory = Path(audio_dir)
