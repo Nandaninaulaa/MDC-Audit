@@ -71,6 +71,7 @@ with st.sidebar:
     )
 
 meta_df: pd.DataFrame | None = None
+compare_df: pd.DataFrame | None = None
 audio_dir_path: Path | None = None
 
 if mode == "Load Built-in Sample Dataset":
@@ -86,6 +87,14 @@ elif mode == "Upload Metadata TSV/CSV":
     if uploaded is not None:
         sep = "\t" if uploaded.name.lower().endswith(".tsv") else ","
         meta_df = adapt_metadata(pd.read_csv(uploaded, sep=sep, low_memory=False))
+    comparison = st.sidebar.file_uploader(
+        "Optional second metadata TSV/CSV (speaker leakage check)",
+        type=["tsv", "csv"],
+        key="speaker_leakage_compare",
+    )
+    if comparison is not None:
+        sep = "\t" if comparison.name.lower().endswith(".tsv") else ","
+        compare_df = adapt_metadata(pd.read_csv(comparison, sep=sep, low_memory=False))
     local_audio = st.sidebar.text_input("Optional local audio folder path", value="")
     if local_audio.strip():
         candidate = Path(local_audio.strip())
@@ -99,6 +108,9 @@ else:
     audio_input = st.sidebar.text_input("Path to audio clips folder", value="")
     if tsv_input.strip() and Path(tsv_input.strip()).is_file():
         meta_df = load_metadata_tsv(tsv_input.strip())
+    compare_input = st.sidebar.text_input("Optional second metadata TSV/CSV path", value="")
+    if compare_input.strip() and Path(compare_input.strip()).is_file():
+        compare_df = load_metadata_tsv(compare_input.strip())
     if audio_input.strip() and Path(audio_input.strip()).is_dir():
         audio_dir_path = Path(audio_input.strip())
 
@@ -107,7 +119,11 @@ if meta_df is None and audio_dir_path is None:
     st.stop()
 
 meta_result = (
-    audit_metadata(meta_df, gender_imbalance_threshold=gender_imbalance_percent / 100)
+    audit_metadata(
+        meta_df,
+        gender_imbalance_threshold=gender_imbalance_percent / 100,
+        compare_df=compare_df,
+    )
     if meta_df is not None
     else None
 )

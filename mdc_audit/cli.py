@@ -66,6 +66,13 @@ def run(
         Path | None,
         typer.Option("--audio-dir", "-a", help="Directory containing audio clips."),
     ] = None,
+    compare_metadata: Annotated[
+        Path | None,
+        typer.Option(
+            "--compare-metadata",
+            help="Optional second TSV/CSV to check client_id speaker overlap with --metadata.",
+        ),
+    ] = None,
     dataset_name: Annotated[
         str,
         typer.Option("--name", "-n", help="Dataset display name."),
@@ -110,6 +117,8 @@ def run(
     ] = False,
 ) -> None:
     """Audit metadata and/or an audio directory and print a report."""
+    if compare_metadata is not None and metadata is None:
+        raise typer.BadParameter("--compare-metadata requires --metadata.")
     if metadata is None and audio_dir is None:
         typer.echo("Provide --metadata and/or --audio-dir (or run `mdc-audit demo`).", err=True)
         raise typer.Exit(code=1)
@@ -147,7 +156,12 @@ def run(
         )
 
     metadata_df = load_metadata_tsv(metadata) if metadata else None
-    meta_result = audit_metadata(metadata_df) if metadata_df is not None else None
+    comparison_df = load_metadata_tsv(compare_metadata) if compare_metadata else None
+    meta_result = (
+        audit_metadata(metadata_df, compare_df=comparison_df)
+        if metadata_df is not None
+        else None
+    )
 
     audio_result = (
         audit_audio_directory(

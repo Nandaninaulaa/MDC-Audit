@@ -60,6 +60,18 @@ class MetadataAuditResult:
     accent_distribution: dict[str, int]
     avg_sentence_words: float | None
     warnings: list[str] = field(default_factory=list)
+    speaker_leakage: SpeakerLeakageResult | None = None
+
+
+@dataclass
+class SpeakerLeakageResult:
+    """Cross-split speaker overlap, counting all affected metadata rows."""
+
+    checked: bool
+    overlapping_speakers: list[str] = field(default_factory=list)
+    affected_clips_by_split: dict[str, int] = field(default_factory=dict)
+    affected_clips: int = 0
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -156,14 +168,109 @@ def _normalized_counts(df: pd.DataFrame, column: str, top_n: int = 15) -> dict[s
     return {str(k): int(v) for k, v in counts.items()}
 
 
+def check_speaker_leakage(
+    df: pd.DataFrame,
+    other: pd.DataFrame | None = None,
+) -> SpeakerLeakageResult:
+    """Detect client IDs shared by train/dev/test splits or two metadata files.
+
+    A single DataFrame must contain a ``split`` column; only train/dev/test
+    rows are compared. With ``other``, the two frames are compared as
+    ``primary`` and ``comparison`` regardless of their split columns.
+    Empty and missing client IDs never count as overlapping speakers.
+    Clip counts include repeated rows for each overlapping speaker.
+    """
+    if not isinstance(df, pd.DataFrame) or (
+        other is not None and not isinstance(other, pd.DataFrame)
+    ):
+        raise TypeError("Speaker leakage inputs must be pandas DataFrames")
+
+    if other is not None:
+        groups = {"primary": df, "comparison": other}
+        if any(_column_series(frame, "client_id") is None for frame in groups.values()):
+            return SpeakerLeakageResult(
+                checked=False,
+                warnings=["Speaker leakage unavailable: both files need a client_id column."],
+            )
+    else:
+        speakers = _column_series(df, "client_id")
+        split_series = _column_series(df, "split")
+        if speakers is None or split_series is None:
+            return SpeakerLeakageResult(
+                checked=False,
+                warnings=["Speaker leakage unavailable: client_id and split columns are required."],
+            )
+        split_names = split_series.astype("string").str.strip().str.lower()
+        groups = {
+            name: df.loc[split_names.eq(name).fillna(False)]
+            for name in ("train", "dev", "test")
+        }
+        groups = {name: frame for name, frame in groups.items() if not frame.empty}
+        if len(groups) < 2:
+            return SpeakerLeakageResult(
+                checked=False,
+                warnings=[
+                    "Speaker leakage unavailable: at least two train/dev/test splits are required."
+                ],
+            )
+
+    counts: dict[str, pd.Series] = {}
+    for name, frame in groups.items():
+        series = _column_series(frame, "client_id")
+        if series is None:
+            continue
+        cleaned = series.astype("string").str.strip()
+        cleaned = cleaned[cleaned.notna() & cleaned.ne("").fillna(False)]
+        counts[name] = cleaned.value_counts()
+
+    memberships: dict[str, int] = {}
+    for speaker_counts in counts.values():
+        for speaker in speaker_counts.index:
+            identifier = str(speaker)
+            memberships[identifier] = memberships.get(identifier, 0) + 1
+    overlapping = sorted(speaker for speaker, seen in memberships.items() if seen > 1)
+    overlap_set = set(overlapping)
+    affected = {
+        name: int(speaker_counts[speaker_counts.index.isin(overlap_set)].sum())
+        for name, speaker_counts in counts.items()
+    }
+    affected_total = sum(affected.values())
+    warnings: list[str] = []
+    if overlapping:
+        sample = ", ".join(repr(speaker) for speaker in overlapping[:10])
+        if len(overlapping) > 10:
+            sample += f", ... (+{len(overlapping) - 10} more)"
+        breakdown = ", ".join(f"{name}: {clips}" for name, clips in affected.items())
+        warnings.append(
+            f"Speaker leakage: {len(overlapping)} client_id value(s) occur across splits; "
+            f"{affected_total} affected clip(s) ({breakdown}). IDs: {sample}."
+        )
+
+    return SpeakerLeakageResult(
+        checked=True,
+        overlapping_speakers=overlapping,
+        affected_clips_by_split=affected,
+        affected_clips=affected_total,
+        warnings=warnings,
+    )
+
+
 def audit_metadata(
     df: pd.DataFrame,
     gender_imbalance_threshold: float = 0.70,
+    compare_df: pd.DataFrame | None = None,
 ) -> MetadataAuditResult:
     """Audit metadata DataFrame for demographic balance, missing fields, and warnings."""
     df = adapt_metadata(df)
     total_clips = len(df)
     warnings: list[str] = []
+    speaker_leakage = (
+        check_speaker_leakage(df, compare_df)
+        if compare_df is not None or "split" in df.columns
+        else None
+    )
+    if speaker_leakage is not None:
+        warnings.extend(speaker_leakage.warnings)
 
     unique_speakers: int | None = None
     speaker_series = _column_series(df, "client_id")
@@ -240,6 +347,7 @@ def audit_metadata(
         accent_distribution=accent_dist,
         avg_sentence_words=avg_sentence_words,
         warnings=warnings,
+        speaker_leakage=speaker_leakage,
     )
 
 
@@ -509,6 +617,19 @@ def generate_markdown_report(
                 "",
                 "### Top Accents",
                 *_format_dict_bullets(meta.accent_distribution),
+                "",
+            ]
+        )
+
+    if meta is not None and meta.speaker_leakage is not None:
+        leakage = meta.speaker_leakage
+        lines.extend(
+            [
+                "### Speaker Leakage Across Splits",
+                f"- **Checked:** {'Yes' if leakage.checked else 'No'}",
+                f"- **Overlapping Speakers:** {len(leakage.overlapping_speakers)}",
+                f"- **Affected Clips:** {leakage.affected_clips}",
+                f"- **Affected Clips by Split:** {leakage.affected_clips_by_split}",
                 "",
             ]
         )
@@ -796,6 +917,18 @@ def generate_html_report(
                         meta.avg_sentence_words,
                     ),
                     ("Missing Values", missing),
+                    (
+                        "Overlapping Speakers",
+                        len(meta.speaker_leakage.overlapping_speakers)
+                        if meta.speaker_leakage is not None and meta.speaker_leakage.checked
+                        else "N/A",
+                    ),
+                    (
+                        "Affected Clips (Speaker Leakage)",
+                        meta.speaker_leakage.affected_clips
+                        if meta.speaker_leakage is not None and meta.speaker_leakage.checked
+                        else "N/A",
+                    ),
                 ]
             )
             + "</tbody></table>"

@@ -14,6 +14,7 @@ from mdc_audit.auditor import (
     audit_audio_directory,
     audit_audio_file,
     audit_metadata,
+    check_speaker_leakage,
     detect_metadata_schema,
     generate_csv_report,
     generate_html_report,
@@ -563,3 +564,155 @@ def test_duplicate_sentences_warning() -> None:
     meta = audit_metadata(df)
 
     assert any("Duplicate sentences" in w for w in meta.warnings)
+
+
+def test_speaker_leakage_detects_all_cross_split_speakers_and_clip_counts() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["alice", "alice", "bob", "alice", "bob", "carol", "carol", "solo"],
+            "split": ["train", "train", "train", "dev", "test", "test", "test", "train"],
+        }
+    )
+    result = check_speaker_leakage(df)
+
+    assert result.checked
+    assert result.overlapping_speakers == ["alice", "bob"]
+    assert result.affected_clips_by_split == {"train": 3, "dev": 1, "test": 1}
+    assert result.affected_clips == 5
+    assert len(result.warnings) == 1
+    assert "5 affected clip(s)" in result.warnings[0]
+    assert "'alice'" in result.warnings[0]
+    assert "'bob'" in result.warnings[0]
+
+
+def test_speaker_leakage_ignores_missing_ids_and_normalizes_splits() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": [" shared ", "shared", "", None, " ", "independent", "unknown"],
+            "split": [" TRAIN ", "DeV", "train", "dev", "test", "TEST", "unlabeled"],
+        }
+    )
+    result = check_speaker_leakage(df)
+
+    assert result.overlapping_speakers == ["shared"]
+    assert result.affected_clips_by_split == {"train": 1, "dev": 1, "test": 0}
+    assert result.affected_clips == 2
+
+
+def test_speaker_leakage_clean_and_single_split_results() -> None:
+    clean = pd.DataFrame(
+        {"client_id": ["a", "b", "c"], "split": ["train", "dev", "test"]}
+    )
+    result = check_speaker_leakage(clean)
+    assert result.checked
+    assert result.overlapping_speakers == []
+    assert result.affected_clips == 0
+    assert result.warnings == []
+
+    one_split = check_speaker_leakage(pd.DataFrame(
+        {"client_id": ["a", "b"], "split": ["train", "train"]}
+    ))
+    assert not one_split.checked
+    assert "at least two" in one_split.warnings[0]
+
+    missing = check_speaker_leakage(pd.DataFrame({"client_id": ["a"]}))
+    assert not missing.checked
+    assert "split columns" in missing.warnings[0]
+
+
+def test_speaker_leakage_compares_two_independent_tsvs(tmp_path: Path) -> None:
+    primary = tmp_path / "train.tsv"
+    comparison = tmp_path / "dev.tsv"
+    pd.DataFrame({"client_id": ["speaker1", "speaker1", "speaker2"]}).to_csv(
+        primary, sep="\t", index=False
+    )
+    pd.DataFrame({"client_id": ["speaker1", "speaker3", "speaker3"]}).to_csv(
+        comparison, sep="\t", index=False
+    )
+
+    result = check_speaker_leakage(
+        load_metadata_tsv(primary), load_metadata_tsv(comparison)
+    )
+
+    assert result.checked
+    assert result.overlapping_speakers == ["speaker1"]
+    assert result.affected_clips_by_split == {"primary": 2, "comparison": 1}
+    assert result.affected_clips == 3
+
+
+def test_speaker_leakage_reports_are_exported_in_all_formats() -> None:
+    df = pd.DataFrame(
+        {"client_id": ["speaker-a", "speaker-b", "speaker-a"],
+         "split": ["train", "dev", "test"]}
+    )
+    meta = audit_metadata(df)
+    assert meta.speaker_leakage is not None
+    assert meta.speaker_leakage.checked
+    assert meta.speaker_leakage.affected_clips == 2
+    assert any("Speaker leakage:" in warning for warning in meta.warnings)
+
+    markdown = generate_markdown_report("Speaker audit", meta=meta)
+    assert "Speaker Leakage Across Splits" in markdown
+    assert "Affected Clips:** 2" in markdown
+
+    json_report = json.loads(generate_json_report("Speaker audit", meta=meta))
+    leakage = json_report["metadata"]["speaker_leakage"]
+    assert leakage["overlapping_speakers"] == ["speaker-a"]
+    assert leakage["affected_clips"] == 2
+    assert any("Speaker leakage:" in warning for warning in json_report["warnings"])
+
+    csv_rows = list(csv.DictReader(generate_csv_report(
+        "Speaker audit", meta=meta
+    ).splitlines()))
+    assert any(row["section"] == "metadata" and
+               row["metric"] == "speaker_leakage" and
+               '"affected_clips": 2' in row["value"] for row in csv_rows)
+
+    html_report = generate_html_report("Speaker audit", meta=meta)
+    assert "Overlapping Speakers" in html_report
+    assert "Affected Clips (Speaker Leakage)" in html_report
+    assert "Speaker leakage:" in html_report
+
+
+def test_speaker_leakage_escapes_html_and_handles_missing_comparison_client_ids() -> None:
+    left = pd.DataFrame({"client_id": ["<script>alert(1)</script>", "single"]})
+    right = pd.DataFrame({"client_id": ["<script>alert(1)</script>"]})
+    meta = audit_metadata(left, compare_df=right)
+    html_report = generate_html_report("Speaker audit", meta=meta)
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_report
+    assert "<script>alert(1)</script>" not in html_report
+
+    unchecked = check_speaker_leakage(left, pd.DataFrame({"path": ["a.wav"]}))
+    assert not unchecked.checked
+    assert "both files need a client_id" in unchecked.warnings[0]
+
+
+def test_cli_comparison_tsv_flags_speaker_leakage(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from mdc_audit.cli import app
+
+    primary = tmp_path / "train.tsv"
+    other = tmp_path / "test.tsv"
+    pd.DataFrame({"client_id": ["same", "train-only"]}).to_csv(
+        primary, sep="\t", index=False
+    )
+    pd.DataFrame({"client_id": ["same", "test-only"]}).to_csv(
+        other, sep="\t", index=False
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app, ["run", "--metadata", str(primary),
+              "--compare-metadata", str(other), "--format", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    parsed = json.loads(result.output)
+    assert parsed["metadata"]["speaker_leakage"]["affected_clips"] == 2
+
+    strict = runner.invoke(
+        app, ["run", "--metadata", str(primary),
+              "--compare-metadata", str(other), "--strict"]
+    )
+    assert strict.exit_code == 1
+    assert "Speaker leakage:" in strict.output

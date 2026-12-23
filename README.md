@@ -130,6 +130,30 @@ When a file contains both layouts, the canonical `path` and `sentence` columns t
 
 ---
 
+## Speaker leakage across train/dev/test
+
+When a metadata TSV/CSV contains a `split` column (`train`, `dev`, `test`),
+the metadata audit automatically checks whether a nonempty `client_id`
+occurs in more than one split. Warnings include the overlapping speaker
+IDs (first 10 shown) and total affected clip rows, with a per-split
+breakdown. The structured JSON/CSV reports retain the complete ID list.
+
+For separate files without a `split` column, use the second TSV/CSV input
+in the **Upload Metadata TSV/CSV** dashboard mode, or the CLI:
+
+```bash
+mdc-audit run --metadata train.tsv --compare-metadata test.tsv --format json
+# Returns exit code 1 if leakage or any other warning is present:
+mdc-audit run --metadata train.tsv --compare-metadata test.tsv --strict
+```
+
+The CLI calls the inputs `primary` and `comparison`. Compare
+`train`/`dev` and `train`/`test` separately when using individual files.
+Missing, null or whitespace-only speaker IDs do not count as overlap.
+A single split is reported as not checkable rather than falsely marked
+leakage-free. No audio files are required for this check.
+
+---
 ## 📜 Dataset Licensing Note
 
 Mozilla Data Collective hosts datasets under **various licenses** (e.g., CC0, CC-BY, custom community licenses). Always verify the specific dataset's license on [Mozilla Data Collective](https://mozilladatacollective.com) before redistributing data or publishing derivatives.
